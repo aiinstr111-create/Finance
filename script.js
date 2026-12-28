@@ -68,7 +68,9 @@ function emptyState() {
     history: [],
     familySyncQueue: [],
     balanceSyncPending: false,
-    balanceUpdatedAt: null
+    balanceUpdatedAt: null,
+    stateSyncPending: false,
+    stateUpdatedAt: null
   };
 }
 
@@ -105,7 +107,9 @@ function normalizeState(data) {
       : [],
 
     balanceSyncPending: Boolean(data.balanceSyncPending),
-    balanceUpdatedAt: data.balanceUpdatedAt || null
+    balanceUpdatedAt: data.balanceUpdatedAt || null,
+    stateSyncPending: Boolean(data.stateSyncPending),
+    stateUpdatedAt: data.stateUpdatedAt || null
   };
 }
 
@@ -114,6 +118,16 @@ let rate = 0;
 
 let database = null;
 let storageMode = "indexedDB";
+let cloudSyncTimer = null;
+
+function scheduleCloudSync() {
+  clearTimeout(cloudSyncTimer);
+  cloudSyncTimer = setTimeout(() => {
+    syncAllData().catch(error => {
+      console.warn("Автоматична синхронізація очікує повторної спроби:", error);
+    });
+  }, 350);
+}
 
 /* =====================================
    EXCHANGE RATE CACHE
@@ -342,10 +356,16 @@ const PERSONAL_AUTH_EMAIL = "anbu@offline-savings.local";
    SAVE DATA
 ===================================== */
 
-async function persist() {
+async function persist(options = {}) {
   await storageReady;
 
   try {
+    const markDirty = options.dirty !== false;
+    if (markDirty) {
+      state.stateSyncPending = true;
+      state.stateUpdatedAt = new Date().toISOString();
+    }
+
     const snapshot = normalizeState(state);
 
     if (storageMode === "indexedDB" && database) {
@@ -375,6 +395,8 @@ async function persist() {
         renderError.message
       );
     }
+
+    if (markDirty) scheduleCloudSync();
 
     return true;
 
@@ -722,7 +744,7 @@ async function syncPersonalBalance(force = false) {
 
   if (error) throw error;
   state.balanceSyncPending = false;
-  await persist();
+  await persist({ dirty: false });
   return true;
 }
 
@@ -751,11 +773,111 @@ async function loadPersonalBalance() {
     state.usd = Number(data.usd) || 0;
     state.balanceSyncPending = false;
     state.balanceUpdatedAt = data.updated_at || null;
-    await persist();
+    await persist({ dirty: false });
   } else {
     state.balanceSyncPending = true;
     state.balanceUpdatedAt = state.balanceUpdatedAt || new Date().toISOString();
     await syncPersonalBalance(true);
+  }
+
+  return true;
+}
+
+function personalStatePayload() {
+  return {
+    uah: Number(state.uah) || 0,
+    usd: Number(state.usd) || 0,
+    goals: Array.isArray(state.goals) ? state.goals : [],
+    expenses: Array.isArray(state.expenses) ? state.expenses : [],
+    apartment: Array.isArray(state.apartment) ? state.apartment : [],
+    history: Array.isArray(state.history) ? state.history : [],
+    familySyncQueue: Array.isArray(state.familySyncQueue)
+      ? state.familySyncQueue
+      : [],
+    balanceUpdatedAt: state.balanceUpdatedAt || null
+  };
+}
+
+function hasPersonalStateData() {
+  return Boolean(
+    Number(state.uah) ||
+    Number(state.usd) ||
+    state.goals.length ||
+    state.expenses.length ||
+    state.apartment.length ||
+    state.history.length ||
+    state.familySyncQueue.length
+  );
+}
+
+async function syncPersonalAppState() {
+  await storageReady;
+
+  const context = await getPersonalAuthContext();
+  const { data: remote, error: readError } = await context.client
+    .from("personal_app_state")
+    .select("state,updated_at")
+    .eq("user_id", context.user.id)
+    .maybeSingle();
+
+  if (readError) throw readError;
+
+  const localTimestamp = state.stateUpdatedAt
+    ? Date.parse(state.stateUpdatedAt)
+    : 0;
+  const remoteTimestamp = remote?.updated_at
+    ? Date.parse(remote.updated_at)
+    : 0;
+
+  // A local edit always wins over an older cloud snapshot.
+  if (state.stateSyncPending && localTimestamp >= remoteTimestamp) {
+    const updatedAt = state.stateUpdatedAt || new Date().toISOString();
+    const { error } = await context.client
+      .from("personal_app_state")
+      .upsert({
+        user_id: context.user.id,
+        state: personalStatePayload(),
+        updated_at: updatedAt
+      }, { onConflict: "user_id" });
+
+    if (error) throw error;
+    state.stateSyncPending = false;
+    state.stateUpdatedAt = updatedAt;
+    await persist({ dirty: false });
+    return true;
+  }
+
+  if (remote?.state && (!state.stateSyncPending || remoteTimestamp > localTimestamp)) {
+    const incoming = normalizeState(remote.state);
+    state = {
+      ...incoming,
+      stateSyncPending: false,
+      stateUpdatedAt: remote.updated_at || null
+    };
+    await persist({ dirty: false });
+    renderAll();
+    return true;
+  }
+
+  if (!remote && hasPersonalStateData()) {
+    state.stateSyncPending = true;
+    state.stateUpdatedAt = state.stateUpdatedAt || new Date().toISOString();
+    return syncPersonalAppState();
+  }
+
+  if (!remote) {
+    const updatedAt = new Date().toISOString();
+    const { error } = await context.client
+      .from("personal_app_state")
+      .upsert({
+        user_id: context.user.id,
+        state: personalStatePayload(),
+        updated_at: updatedAt
+      }, { onConflict: "user_id" });
+    if (error) throw error;
+    state.stateSyncPending = false;
+    state.stateUpdatedAt = updatedAt;
+    await persist({ dirty: false });
   }
 
   return true;
@@ -901,12 +1023,19 @@ async function syncAllData() {
     balanceOk = false;
     console.warn("Personal balance sync error:", error);
   }
+  let appStateOk = true;
+  try {
+    appStateOk = await syncPersonalAppState();
+  } catch (error) {
+    appStateOk = false;
+    console.warn("Personal app state sync error:", error);
+  }
   const sheetsOk = await syncToGoogleSheets();
   if (!navigator.onLine) setSyncIndicator("offline");
   else if (hasWeakNetwork()) setSyncIndicator("weak");
-  else if (supabaseOk !== false && balanceOk !== false && sheetsOk !== false) setSyncIndicator("synced");
+  else if (supabaseOk !== false && balanceOk !== false && appStateOk !== false && sheetsOk !== false) setSyncIndicator("synced");
   else setSyncIndicator("offline");
-  return supabaseOk !== false && balanceOk !== false && sheetsOk !== false;
+  return supabaseOk !== false && balanceOk !== false && appStateOk !== false && sheetsOk !== false;
 }
 
 async function loadPersonalExpenses() {
@@ -931,7 +1060,7 @@ async function loadPersonalExpenses() {
     !remote.some(row => String(row.id) === String(item.id))
   );
   state.expenses = [...remote, ...localOnly];
-  await persist();
+  await persist({ dirty: false });
 }
 
 function historyAdd(
@@ -2281,6 +2410,11 @@ async function switchAccountStorage(userId) {
 
 async function finishAuthentication(user) {
   await switchAccountStorage(user.id);
+  try {
+    await syncPersonalAppState();
+  } catch (error) {
+    console.warn("Personal app state table is not ready yet:", error);
+  }
   $("authGate")?.classList.add("hidden");
   $("logoutButton")?.classList.remove("hidden");
   await loadPersonalExpenses();
