@@ -1,5 +1,4 @@
-
-const CACHE_NAME = "offline-savings-v10-personal";
+const CACHE_NAME = "offline-savings-v11-personal-balance";
 
 const APP_FILES = [
   "./",
@@ -73,8 +72,8 @@ self.addEventListener("fetch", (event) => {
         })
         .catch(async () => {
           return (
-            await caches.match("./index.html") ||
-            await caches.match("./")
+            (await caches.match("./index.html")) ||
+            (await caches.match("./"))
           );
         })
     );
