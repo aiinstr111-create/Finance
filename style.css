@@ -1776,3 +1776,31 @@ html[data-theme="pink"] .theme-dot-pink {
     0 0 0 2px #ffffff,
     0 0 18px rgba(143, 124, 255, .8);
 }
+/* Кружечок нової Aurora-теми */
+
+.theme-switch .theme-dot-pink {
+  background:
+    radial-gradient(
+      circle at 30% 25%,
+      #d9f7ff 0 8%,
+      transparent 9%
+    ),
+    linear-gradient(
+      135deg,
+      #36d1dc 0%,
+      #5968ff 42%,
+      #a855f7 72%,
+      #172554 100%
+    );
+
+  border-color: rgba(210, 235, 255, .8);
+  box-shadow:
+    inset -4px -5px 9px rgba(5, 10, 35, .45),
+    0 0 12px rgba(104, 126, 255, .55);
+}
+
+.theme-switch .theme-dot-pink.active {
+  box-shadow:
+    0 0 0 3px var(--accent),
+    0 0 22px rgba(126, 143, 255, .9);
+}
