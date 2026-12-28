@@ -67,7 +67,8 @@ function emptyState() {
     apartment: [],
     history: [],
     familySyncQueue: [],
-    balanceSyncPending: false
+    balanceSyncPending: false,
+    balanceUpdatedAt: null
   };
 }
 
@@ -103,7 +104,8 @@ function normalizeState(data) {
       ? data.familySyncQueue
       : [],
 
-    balanceSyncPending: Boolean(data.balanceSyncPending)
+    balanceSyncPending: Boolean(data.balanceSyncPending),
+    balanceUpdatedAt: data.balanceUpdatedAt || null
   };
 }
 
@@ -703,18 +705,19 @@ async function syncPersonalExpense(item, context) {
   if (error) throw error;
 }
 
-async function syncPersonalBalance() {
+async function syncPersonalBalance(force = false) {
   await storageReady;
-  if (!state.balanceSyncPending) return true;
+  if (!force && !state.balanceSyncPending) return true;
 
   const context = await getPersonalAuthContext();
+  const updatedAt = state.balanceUpdatedAt || new Date().toISOString();
   const { error } = await context.client
     .from("personal_balances")
     .upsert({
       user_id: context.user.id,
       uah: Number(state.uah) || 0,
       usd: Number(state.usd) || 0,
-      updated_at: new Date().toISOString()
+      updated_at: updatedAt
     }, { onConflict: "user_id" });
 
   if (error) throw error;
@@ -725,22 +728,34 @@ async function syncPersonalBalance() {
 
 async function loadPersonalBalance() {
   const context = await getPersonalAuthContext();
+  const localUah = Number(state.uah) || 0;
+  const localUsd = Number(state.usd) || 0;
+  const localPending = Boolean(state.balanceSyncPending);
   const { data, error } = await context.client
     .from("personal_balances")
-    .select("uah,usd")
+    .select("uah,usd,updated_at")
     .eq("user_id", context.user.id)
     .maybeSingle();
 
   if (error) throw error;
 
-  if (data) {
+  if (data && localPending) {
+    await syncPersonalBalance(true);
+  } else if (data && !Number(data.uah) && !Number(data.usd) && (localUah || localUsd)) {
+    // Do not replace an existing local balance with an initial zero row.
+    state.balanceSyncPending = true;
+    state.balanceUpdatedAt = state.balanceUpdatedAt || new Date().toISOString();
+    await syncPersonalBalance(true);
+  } else if (data) {
     state.uah = Number(data.uah) || 0;
     state.usd = Number(data.usd) || 0;
     state.balanceSyncPending = false;
+    state.balanceUpdatedAt = data.updated_at || null;
     await persist();
   } else {
     state.balanceSyncPending = true;
-    await syncPersonalBalance();
+    state.balanceUpdatedAt = state.balanceUpdatedAt || new Date().toISOString();
+    await syncPersonalBalance(true);
   }
 
   return true;
@@ -1090,6 +1105,7 @@ $("balanceForm").addEventListener(
       : "usd";
 
     state.balanceSyncPending = true;
+    state.balanceUpdatedAt = new Date().toISOString();
 
     if (action === "add") {
       state[key] += amount;
